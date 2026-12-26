@@ -1,0 +1,327 @@
+<!doctype html>
+<!--
+  WEATHER: clear -> cloudy -> rain -> storm (one file, no libraries)
+  Computer: WASD / arrows to walk, drag to look.
+  Phone: left half to walk, right half to look.
+  In your game: setWeather('clear','cloudy','overcast','drizzle','rain',
+                  'storm','hail','rainbow','fog' or 'snow')
+                setHour(0 to 24). A full day takes 3 minutes.
+-->
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Weather</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;touch-action:none;background:#000}canvas{display:block;width:100%;height:100%}</style>
+</head><body>
+<canvas id="c"></canvas>
+<pre id="err" hidden style="position:fixed;inset:0;margin:0;padding:24px;white-space:pre-wrap;background:#300;color:#fff"></pre>
+<script id="f" type="x-shader/x-fragment">
+precision highp float;
+uniform vec2 res, pos, look;
+uniform float time, cover, rain, flash, bolt;
+uniform vec3 sun;        // sun direction, moves through the day
+uniform float snow, fog, hail, bow, wet;
+uniform vec3 feet[6];    // recent footsteps: x, z, time
+
+uniform sampler2D tex;   // 256x256 random values made in JavaScript (repeats forever)
+float hash(vec2 p){return texture2D(tex,(mod(floor(p),256.)+.5)/256.).r;}
+float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  return texture2D(tex,(mod(i,256.)+f+.5)/256.).r;}
+float fbm(vec2 p){float v=0.,a=.5;for(int i=0;i<5;i++){v+=a*noise(p);p=p*2.03+7.1;a*=.5;}return v;}
+
+// ---- 3D CLOUDS ----
+float noise3(vec3 p){vec3 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  vec2 q=mod(i.xy+mod(i.z,256.)*vec2(37.,17.),256.)+f.xy;
+  vec2 v=texture2D(tex,(q+.5)/256.).rg;
+  return mix(v.r,v.g,f.z);}
+
+// how much cloud is at point p (flat bottoms, billowy tops)
+float density(vec3 p){
+  float h=(p.y-1.)/1.8;                                   // 0 = cloud base, 1 = top
+  if(h<0.||h>1.)return 0.;
+  vec3 q=p*.75+vec3(time*.05*(1.+rain),-time*.012,time*.02); // drift and churn
+  float n=noise3(q)*.55+noise3(q*2.3+time*.03)*.27+noise3(q*5.1)*.12+noise3(q*11.)*.06;
+  float shape=smoothstep(0.,.08,h)*(1.-smoothstep(.25,1.,h));
+  return clamp((n*(.55+.45*shape)-(.60-cover*.30))*5.,0.,1.)*smoothstep(0.,.05,h);
+}
+
+float dayAmt(){return smoothstep(-.12,.3,sun.y);}
+float duskAmt(){return (1.-smoothstep(0.,.4,abs(sun.y)))*(1.-cover*.6);}
+vec3 light(){return mix(vec3(.13,.19,.34),vec3(1.),dayAmt())*mix(vec3(1.),vec3(1.2,.8,.56),duskAmt());}
+
+// ---- SKY: blue, sun, then march through the cloud layer ----
+vec3 sky(vec3 d,int steps){
+  float y=max(d.y,0.);
+  vec3 c=mix(mix(vec3(.68,.79,.90),vec3(.17,.38,.72),pow(y,.5)), vec3(.30,.34,.39), smoothstep(.3,.9,cover));
+  float k=max(dot(d,sun),0.);
+  c*=light();
+  c=mix(c,vec3(.95,.45,.2),duskAmt()*(1.-smoothstep(0.,.35,y))*.75);   // sunrise / sunset glow
+  c+=vec3(1.,.8,.55)*(pow(k,500.)*3.+pow(k,12.)*.2)*(1.-cover)*smoothstep(-.1,.05,sun.y);
+  float night=(1.-dayAmt())*(1.-smoothstep(.2,.8,cover));
+  float m=max(dot(d,-sun),0.);
+  c+=vec3(.8,.86,1.)*(smoothstep(.9993,.9996,m)+pow(m,200.)*.15)*night;  // moon
+  float up=smoothstep(0.,.2,d.y);
+  float band=exp(-pow(dot(d,vec3(.57,.33,.75))*4.5,2.));   // Milky Way
+  c+=vec3(.10,.11,.17)*band*smoothstep(.3,.8,noise(d.xy*11.+d.z*6.)*.6+noise(d.yz*31.)*.4)*night*up;
+  for(int i=0;i<2;i++){
+    float sc=i==0?90.:210.;
+    vec3 q=d*sc, id=floor(q); vec2 key=id.xy+id.z*vec2(37.,17.)+float(i)*91.;
+    float rnd=hash(key+7.), keep=step(1.-(i==0?.08:.12+band*.2),hash(key));
+    float twinkle=1.+.3*sin(time*(2.+rnd*4.)+rnd*40.);
+    vec3 tint=mix(vec3(.7,.8,1.),vec3(1.,.85,.68),hash(key+13.));
+    c+=tint*keep*(.2+1.3*rnd*rnd*rnd)*twinkle*night*up*(1.-smoothstep(0.,sc*.0032,length(fract(q)-.5)));
+  }
+  if(d.y>0.){
+    float t=1./(d.y+.08), dt=1.8/(d.y+.08)/float(steps);
+    t+=dt*hash(gl_FragCoord.xy)*.45;                      // hides banding
+    vec4 acc=vec4(0.);
+    for(int i=0;i<28;i++){
+      if(i>=steps||acc.a>.97)break;
+      vec3 p=d*t+vec3(pos.x,0.,pos.y)*.04; float den=density(p);
+      if(den>.01){
+        float shade=density(p+sun*.3);                    // is there cloud between here and the sun?
+        float h=(p.y-1.)/1.8;
+        vec3 col=mix(vec3(.42,.48,.60),vec3(1.05,1.,.93),clamp((1.-shade)*.75+h*.45,0.,1.));
+        col+=vec3(.5,.4,.3)*pow(k,6.)*(1.-shade);          // silver lining
+        col*=(1.-rain*.6)*light();
+        float a=1.-exp(-den*dt*5.);
+        acc+=vec4(col,1.)*a*(1.-acc.a);
+      }
+      t+=dt;
+    }
+    float far=smoothstep(0.,.14,d.y);                     // fade into the horizon haze
+    c=c*(1.-acc.a*far)+acc.rgb*far;
+  }
+  return c+flash*vec3(.7,.75,.95)*.4;
+}
+
+// ---- RING RIPPLES where drops hit puddles ----
+vec2 drops(vec2 p){
+  vec2 sum=vec2(0.);
+  for(int k=0;k<2;k++){
+    vec2 q=p*2.5+float(k)*.5, id=floor(q), f=fract(q)-.5;
+    float t=time*1.4+hash(id+float(k)*17.), life=fract(t);
+    vec2 off=vec2(hash(id+floor(t)),hash(id-floor(t)))*.4-.2;
+    vec2 v=f-off; float d=length(v), x=d-life*.3;
+    sum+=v/max(d,.001)*sin(x*60.)*exp(-x*x*900.)*(1.-life);
+  }
+  return sum*rain;
+}
+
+// ---- FALLING RAIN, in layers from near to far ----
+float streaks(vec3 rd){
+  float a=atan(rd.x,rd.z), h=rd.y/length(rd.xz), v=0.;
+  for(int i=0;i<3;i++){
+    float s=60.+float(i)*55.;
+    vec2 q=vec2(a*s+h*s*.08, h*s*.09+time*(14.-float(i)*2.));
+    float col=floor(q.x); q.y+=hash(vec2(col,float(i)))*9.;
+    float on=step(1.-rain*.35,hash(vec2(col,floor(q.y))+float(i)*31.));
+    v+=on*smoothstep(.16,0.,abs(fract(q.x)-.5))*sin(fract(q.y)*3.14159)*(.3-float(i)*.07);
+  }
+  return v*rain;
+}
+
+// snowflakes drift slowly; hailstones drop fast
+float flakes(vec3 rd,float speed,float sway){
+  float a=atan(rd.x,rd.z), h=rd.y/length(rd.xz), v=0.;
+  for(int i=0;i<3;i++){
+    float s=14.+float(i)*11.;
+    vec2 q=vec2(a*s+sin(time+h*3.+float(i))*sway, h*s+time*speed*(1.+float(i)*.3));
+    vec2 id=floor(q);
+    vec2 off=vec2(hash(id+float(i)*31.),hash(id+53.))*.6-.3;
+    v+=step(.65,hash(id+float(i)*7.+3.))*(1.-smoothstep(.04,.13-float(i)*.02,length(fract(q)-.5-off)));
+  }
+  return min(v,1.);
+}
+
+void main(){
+  vec2 uv=(2.*gl_FragCoord.xy-res)/res.y;
+  vec3 rd=normalize(vec3(uv,1.5));
+  float cp=cos(look.y),sp=sin(look.y),cy=cos(look.x),sy=sin(look.x);
+  rd.yz=vec2(rd.y*cp+rd.z*sp, rd.z*cp-rd.y*sp);
+  rd.xz=vec2(rd.x*cy+rd.z*sy, rd.z*cy-rd.x*sy);
+  vec3 col=sky(rd,28);
+
+  // ---- GROUND: earth that gets wet, with reflective puddles ----
+  if(rd.y<0.){
+    float t=1.7/-rd.y; vec2 p=pos+rd.xz*t;
+        float puddle=smoothstep(.52,.60,fbm(p*.22))*wet;
+    float detail=1.-smoothstep(8.,35.,t);
+    float g=mix(.5,fbm(p*5.),detail);
+    vec3 earth=mix(vec3(.11,.085,.055),vec3(.19,.19,.09),fbm(p*.6))*(.5+g);
+    earth*=(1.-wet*.45)*(1.-cover*.3);
+    vec2 r=drops(p)*detail*.25+(vec2(noise(p*9.),noise(p*9.+5.))-.5)*.02*(1.-puddle);
+    // footsteps: rings spread out and water sprays up where you tread in a puddle
+    float spray=0.;
+    for(int i=0;i<6;i++){
+      float age=time-feet[i].z; if(age<0.||age>1.6)continue;
+      vec2 v=p-feet[i].xy; float dist=length(v), x=dist-age*.8;
+      r+=v/max(dist,.001)*sin(x*38.)*exp(-x*x*70.)*(1.-age/1.6)*puddle*.55;
+      spray+=(1.-smoothstep(.1,.4,dist))*(1.-smoothstep(0.,.35,age))*step(.55,noise(v*28.+age*9.))*puddle;
+      earth*=1.-.35*(1.-smoothstep(.08,.16,dist))*(1.-puddle)*(1.-age/1.6); // footprint
+    }
+    earth=mix(earth,vec3(.82,.85,.9)*(.8+g*.3),snow*.9);      // snow settles
+    vec3 n=normalize(vec3(r.x,1.,r.y));
+    vec3 ref=reflect(rd,n); ref.y=abs(ref.y);
+    float fres=.03+.97*pow(1.-max(dot(n,-rd),0.),5.);
+    vec3 ground=mix(earth,sky(ref,7),clamp(fres*(wet*.3+puddle*1.4)+puddle*.15,0.,1.));
+    ground=mix(ground,ground*light(),1.-clamp(fres*(wet*.3+puddle*1.4),0.,1.))+flash*earth*2.;
+    ground+=vec3(.7,.75,.8)*spray*light();
+    col=mix(ground,sky(normalize(vec3(rd.x,0.,rd.z)),1),1.-exp(-t*(.012+rain*.04)));
+  }
+  col=mix(col,vec3(.55,.6,.68)*light()+flash*.4,streaks(rd));
+  // ---- RAINBOW, opposite the sun ----
+  vec3 axis=normalize(vec3(-sun.x,max(-sun.y,-.35),-sun.z));
+  float deg=degrees(acos(clamp(dot(rd,axis),-1.,1.)));
+  float hue=(deg-39.)/4.;
+  if(hue>0.&&hue<1.&&rd.y>0.){
+    vec3 rb=clamp(vec3(hue*3.-1.,1.-abs(hue-.5)*2.6,1.-hue*2.2),0.,1.);
+    col+=rb*sin(hue*3.14159)*bow*dayAmt()*.35*smoothstep(0.,.08,rd.y);
+  }
+  // ---- FOG, SNOW, HAIL ----
+  float thickFog=fog*(rd.y<0.?1.-exp(-1.7/-rd.y*.16):1.-.8*smoothstep(0.,.7,rd.y));
+  col=mix(col,vec3(.62,.66,.70)*light(),thickFog);
+  col=mix(col,vec3(.95)*light(),flakes(rd,1.2,.6)*snow);
+  col=mix(col,vec3(.85,.9,.95)*light(),flakes(rd,11.,0.)*hail);
+  // ---- LIGHTNING BOLT ----
+  if(flash>.05&&rd.y>0.&&rd.y<.6){
+    float a=atan(rd.x,rd.z)-bolt;
+    a=mod(a+3.14159,6.28318)-3.14159;
+    a+=(noise(vec2(rd.y*14.,bolt*9.))-.5)*.16+(noise(vec2(rd.y*60.,bolt*5.))-.5)*.035;
+    col+=vec3(.75,.8,1.)*flash*(smoothstep(.006,0.,abs(a))*2.+exp(-abs(a)*40.)*.35);
+  }
+  gl_FragColor=vec4(col+hash(gl_FragCoord.xy)/255.,1.);
+}
+</script>
+<script>
+// ---- ERRORS show on screen ----
+function fail(m){const b=document.getElementById('err');b.hidden=false;b.textContent='Weather stopped working:\n\n'+m}
+try{
+const c=document.getElementById('c'),gl=c.getContext('webgl');
+if(!gl)throw new Error('This device does not support WebGL.');
+c.addEventListener('webglcontextlost',()=>fail('The graphics card reset. Reload the page.'));
+const pr=gl.createProgram();
+[[gl.VERTEX_SHADER,'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}'],[gl.FRAGMENT_SHADER,document.getElementById('f').textContent]].forEach(([type,src])=>{
+  const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));
+  gl.attachShader(pr,s);
+});
+gl.linkProgram(pr);
+if(!gl.getProgramParameter(pr,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(pr));
+gl.useProgram(pr);
+gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+const a=gl.getAttribLocation(pr,'p');gl.enableVertexAttribArray(a);gl.vertexAttribPointer(a,2,gl.FLOAT,false,0,0);
+// random texture: green holds red shifted by (37,17), used for 3D noise
+const R=new Uint8Array(65536),noiseData=R,px=new Uint8Array(65536*4);
+for(let i=0;i<65536;i++)R[i]=Math.random()*256;
+for(let y=0;y<256;y++)for(let x=0;x<256;x++)px.set([R[y*256+x],R[((y+17)&255)*256+((x+37)&255)],0,255],(y*256+x)*4);
+gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,256,256,0,gl.RGBA,gl.UNSIGNED_BYTE,px);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+const U={};['res','pos','look','time','cover','rain','flash','bolt','sun','snow','fog','hail','bow','wet','feet[0]'].forEach(n=>U[n]=gl.getUniformLocation(pr,n));
+
+// ---- SOUND: rain and thunder (starts after your first tap or key press) ----
+let audio=null,rainVol=null,noiseBuf=null;
+function hiss(type,freq,vol){
+  const src=audio.createBufferSource(),f=audio.createBiquadFilter(),g=audio.createGain();
+  src.buffer=noiseBuf;src.loop=true;f.type=type;f.frequency.value=freq;g.gain.value=vol;
+  src.connect(f);f.connect(g);g.connect(audio.destination);src.start();return{src,g};
+}
+function startSound(){
+  if(audio){audio.resume();return}
+  const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;
+  audio=new AC();noiseBuf=audio.createBuffer(1,audio.sampleRate*2,audio.sampleRate);
+  const d=noiseBuf.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+  rainVol=hiss('lowpass',2500,0).g;
+}
+addEventListener('pointerdown',startSound);addEventListener('pointerup',startSound);addEventListener('keydown',startSound);
+function thunder(){
+  if(!audio)return;
+  const{src,g}=hiss('lowpass',180,0),t=audio.currentTime+.4+Math.random()*1.5;
+  g.gain.setValueAtTime(.001,t);g.gain.exponentialRampToValueAtTime(1,t+.08);
+  g.gain.exponentialRampToValueAtTime(.001,t+3.5);src.stop(t+3.6);
+}
+
+// ---- DAY / NIGHT ----
+const DAY_SECONDS=180; // length of one full day
+let hour=15,boltAt=0;  // starting time, 0-24
+window.setHour=h=>{hour=h};
+
+// ---- WEATHER: changes every 20 seconds, blending smoothly ----
+//            clouds rain snow fog hail rainbow
+const TYPES={clear:[.15,0,0,0,0,0], cloudy:[.6,0,0,0,0,0], overcast:[1,0,0,0,0,0],
+  drizzle:[.85,.25,0,.15,0,0], rain:[.88,.65,0,0,0,0], storm:[1,1,0,0,0,0],
+  hail:[.95,.3,0,0,1,0], rainbow:[.4,.08,0,0,0,1], fog:[.55,0,0,1,0,0], snow:[.85,0,1,.2,0,0]};
+const ORDER=Object.keys(TYPES),now=[...TYPES.clear];
+let kind='clear',held=0,cover=.15,rain=0,flash=0,wet=0;
+const feet=new Float32Array(18).fill(-100);let foot=0,lastX=0,lastZ=0;
+// same noise as the shader, so the game knows when you step in a puddle
+function noiseJS(x,y){
+  const i=Math.floor(x),j=Math.floor(y);let u=x-i,v=y-j;u*=u*(3-2*u);v*=v*(3-2*v);
+  const at=(a,b)=>noiseData[(b&255)*256+(a&255)]/255;
+  return (at(i,j)*(1-u)+at(i+1,j)*u)*(1-v)+(at(i,j+1)*(1-u)+at(i+1,j+1)*u)*v;
+}
+function isPuddle(x,z){
+  let v=0,a=.5,px=x*.22,pz=z*.22;
+  for(let i=0;i<5;i++){v+=a*noiseJS(px,pz);px=px*2.03+7.1;pz=pz*2.03+7.1;a*=.5}
+  return v>.56&&wet>.3;
+}
+function splashSound(){
+  if(!audio)return;
+  const{src,g}=hiss('bandpass',1200,0),t=audio.currentTime;
+  g.gain.setValueAtTime(.5,t);g.gain.exponentialRampToValueAtTime(.001,t+.25);src.stop(t+.3);
+}
+window.setWeather=k=>{if(TYPES[k]){kind=k;held=0}};
+
+// ---- CONTROLS ----
+const keys={},pos=[0,0];let yaw=0,pitch=.12,walk=null,drag=null;
+addEventListener('keydown',e=>keys[e.code]=1);addEventListener('keyup',e=>keys[e.code]=0);
+addEventListener('blur',()=>{for(const k in keys)keys[k]=0;walk=drag=null});
+c.onpointerdown=e=>{c.setPointerCapture(e.pointerId);const p={id:e.pointerId,x:e.clientX,y:e.clientY,dx:0,dy:0};
+  if(e.pointerType==='touch'&&e.clientX<innerWidth/2)walk=p;else drag=p};
+c.onpointermove=e=>{
+  if(walk&&e.pointerId===walk.id){walk.dx=e.clientX-walk.x;walk.dy=e.clientY-walk.y}
+  if(drag&&e.pointerId===drag.id){yaw+=(e.clientX-drag.x)*.004;pitch=Math.max(-.9,Math.min(.9,pitch-(e.clientY-drag.y)*.004));drag.x=e.clientX;drag.y=e.clientY}
+};
+c.onpointerup=c.onpointercancel=e=>{if(walk&&e.pointerId===walk.id)walk=null;if(drag&&e.pointerId===drag.id)drag=null};
+
+let last=0;
+requestAnimationFrame(function frame(t){
+  const dt=Math.min(t-last,50)/1000;last=t;
+  held+=dt;if(held>20){held=0;kind=ORDER[(ORDER.indexOf(kind)+1)%4]}
+  const ease=1-Math.exp(-dt*.35);
+  TYPES[kind].forEach((v,i)=>now[i]+=(v-now[i])*ease);
+  cover=now[0];rain=now[1];
+  // ground gets wet quickly and dries slowly, so puddles stay after the rain
+  wet+=(Math.min(1,rain*2)-wet)*(1-Math.exp(-dt*(rain*2>wet?.3:.025)));
+  flash*=Math.exp(-dt*7);if(kind==='storm'&&Math.random()<dt*.3){flash=1;boltAt=yaw+(Math.random()-.5)*1.2;thunder()}
+  if(rainVol)rainVol.gain.value=rain*.22;
+  hour=(hour+dt*24/DAY_SECONDS)%24;
+  const ang=(hour-6)/24*Math.PI*2; // sunrise 6, sunset 18
+  const key=(a,b)=>keys[a]||keys[b]?1:0;
+  let f=key('KeyW','ArrowUp')-key('KeyS','ArrowDown'),s=key('KeyD','ArrowRight')-key('KeyA','ArrowLeft');
+  if(walk){f=-walk.dy/60;s=walk.dx/60}
+  const step=1.3*dt/Math.max(1,Math.hypot(f,s));
+  pos[0]+=(Math.sin(yaw)*f+Math.cos(yaw)*s)*step;pos[1]+=(Math.cos(yaw)*f-Math.sin(yaw)*s)*step;
+  const time=(t/1000)%3600;
+  if(Math.hypot(pos[0]-lastX,pos[1]-lastZ)>.6){
+    lastX=pos[0];lastZ=pos[1];
+    const side=foot%2?.16:-.16;
+    const fx=lastX+Math.sin(yaw)*.9+Math.cos(yaw)*side,fz=lastZ+Math.cos(yaw)*.9-Math.sin(yaw)*side;
+    feet.set([fx,fz,time],(foot++%6)*3);
+    if(isPuddle(fx,fz))splashSound();
+  }
+  const w=Math.round(innerWidth*.6),h=Math.round(innerHeight*.6);
+  if(c.width!==w||c.height!==h){c.width=w;c.height=h;gl.viewport(0,0,w,h)}
+  gl.uniform2f(U.res,w,h);gl.uniform2f(U.pos,pos[0],pos[1]);gl.uniform2f(U.look,yaw,pitch);
+  gl.uniform1f(U.time,time);gl.uniform1f(U.wet,wet);gl.uniform3fv(U['feet[0]'],feet);
+  ['snow','fog','hail','bow'].forEach((n,i)=>gl.uniform1f(U[n],now[i+2]));gl.uniform1f(U.cover,cover);gl.uniform1f(U.rain,rain);gl.uniform1f(U.flash,flash);
+  const sx=Math.cos(ang)*.45,sy=Math.sin(ang),sz=Math.cos(ang)*.89,n=Math.hypot(sx,sy,sz);
+  gl.uniform3f(U.sun,sx/n,sy/n,sz/n);gl.uniform1f(U.bolt,boltAt);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  requestAnimationFrame(frame);
+});
+}catch(e){fail(e.message)}
+</script>
+</body></html>
